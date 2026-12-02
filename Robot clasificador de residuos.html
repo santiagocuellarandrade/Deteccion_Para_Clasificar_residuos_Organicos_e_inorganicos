@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="es" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Brazo robótico clasificador de residuos</title>
+<style>
+:root{--bg:#f4f6f9;--panel:#fff;--fg:#1c2330;--muted:#667085;--line:#d0d5dd;--belt:#4b5563;--belt2:#6b7280;--green:#2ea043;--red:#e5484d;--steel:#7b8799;--accent:#2563eb;--floor:#e6eaf0;
+box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#0f141b;--panel:#18202b;--fg:#e8edf4;--muted:#9aa6b8;--line:#2c3746;--belt:#2f3947;--belt2:#445064;--steel:#9aa6b8;--floor:#141b25}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#0f141b;--panel:#18202b;--fg:#e8edf4;--muted:#9aa6b8;--line:#2c3746;--belt:#2f3947;--belt2:#445064;--steel:#9aa6b8;--floor:#141b25}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:980px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:0 0 4px}
+p.sub{margin:0 0 12px;color:var(--muted);font-size:14px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.card b{display:block;font-size:24px}
+.card span{font-size:12px;color:var(--muted)}
+.g b{color:var(--green)}.r b{color:var(--red)}
+canvas{width:100%;height:auto;display:block;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:12px}
+button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:14px;cursor:pointer}
+button.sec{background:var(--panel);color:var(--fg);border:1px solid var(--line)}
+label{font-size:13px;color:var(--muted);display:flex;gap:8px;align-items:center}
+#estado{flex:1 1 220px;font-size:14px;min-height:20px}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:13px;overflow-x:auto;margin:12px 0 0}
+</style>
+</head>
+<body>
+<main>
+<h1>Brazo robótico que detecta mediante visión por computador y clasifica residuos orgánicos e inorgánicos</h1>
+<p class="sub">El gripper toma cada objeto de la banda: verde = orgánico, rojo = inorgánico.</p>
+<div class="stats">
+<div class="card"><b id="sT">0</b><span>Objetos clasificados</span></div>
+<div class="card g"><b id="sO">0</b><span>Orgánicos (verde)</span></div>
+<div class="card r"><b id="sI">0</b><span>Inorgánicos (rojo)</span></div>
+</div>
+<canvas id="cv" width="900" height="540"></canvas>
+<div class="bar">
+<button id="bP">Pausar</button>
+<button class="sec" id="bR">Reiniciar</button>
+<label>Velocidad <input id="vel" type="range" min="0.5" max="3" step="0.25" value="1"></label>
+<label>Secuencia de Colab <input id="seq" value="IIOOOIIOOOI" style="width:170px"></label>
+<button class="sec" id="bL">Cargar</button>
+<button class="sec" id="bJ">Cargar JSON</button>
+<input type="file" id="jsonFile" accept=".json" hidden>
+<div id="estado">Listo.</div>
+</div>
+<div class="bar">
+<label>ID del archivo en Drive <input id="driveId" placeholder="resultado.json" style="width:260px"></label>
+<label>API key <input id="driveKey" placeholder="AIza..." style="width:200px"></label>
+<button id="bD">Leer de Drive</button>
+</div>
+<pre id="res">Esperando clasificación…</pre>
+</main>
+<script>
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+let ORDER="IIOOOIIOOOI";const S=30,RAIL=50,BELT_TOP=400,PICK_X=450,SPAWN_X=250;
+const EXT_PICK=350,EXT_UP=70,EXT_BIN=190,BIN_TOP=300,BIN_BOT=438,INNER=130;
+const BINX={O:120,I:780},BINW=170,SPEED_BELT=80;
+let TOTAL;function calcTotal(){TOTAL={O:[...ORDER].filter(c=>c=='O').length,I:[...ORDER].filter(c=>c=='I').length}}calcTotal();
+const NAME={O:'ORGÁNICO',I:'INORGÁNICO'};
+let items,spawned,counts,fill,R,running=true,time=0,done,speed=1,offset=0;
+const idOf=k=>DET&&DET[k]&&DET[k].n!=null?DET[k].n:k+1; // el número del objeto sale del JSON de Colab
+
+function reset(){
+ items=[];spawned=0;counts={O:0,I:0};fill={O:0,I:0};done=false;
+ R={x:PICK_X,ext:EXT_UP,open:1,phase:'wait',t:0,item:null,fx:0,fe:0,fo:0};
+ document.getElementById('estado').textContent='Esperando objeto…';
+ document.getElementById('res').textContent='Esperando clasificación…';
+}
+function setPhase(p){R.phase=p;R.t=0;R.fx=R.x;R.fe=R.ext;R.fo=R.open}
+const ease=t=>t<.5?2*t*t:1-Math.pow(-2*t+2,2)/2,lerp=(a,b,t)=>a+(b-a)*t;
+const say=t=>document.getElementById('estado').textContent=t;
+
+function update(dt){
+ time+=dt;
+ for(const k of ['O','I'])fill[k]+=(counts[k]/TOTAL[k]-fill[k])*Math.min(1,dt*4);
+ // banda y aparición de objetos
+ const belt=items.filter(i=>i.state=='belt');
+ if(spawned<ORDER.length&&(belt.length==0||Math.min(...belt.map(i=>i.x))>=SPAWN_X+110)){
+  items.push({id:idOf(spawned),type:ORDER[spawned],x:SPAWN_X,cy:BELT_TOP-S/2,state:'belt',vy:0});spawned++;
+ }
+ const front=belt.length?belt.reduce((a,b)=>a.x>b.x?a:b):null;
+ let d=SPEED_BELT*speed*dt;
+ if(front&&front.x+d>=PICK_X)d=Math.max(0,PICK_X-front.x);
+ for(const i of belt)i.x+=d;
+ offset=(offset+d)%24;
+ // robot
+ R.t+=dt*speed;
+ const it=R.item;
+ const tw=(dur,fn)=>{const p=Math.min(1,R.t/dur);fn(ease(p));return p>=1};
+ if(R.phase=='wait'){
+  if(front&&front.x>=PICK_X-0.5&&Math.abs(R.x-PICK_X)<1){R.item=front;say('Detectado objeto '+front.id+' ('+NAME[front.type]+'). Bajando gripper…');setPhase('down1')}
+ }else if(R.phase=='down1'){if(tw(.8,e=>R.ext=lerp(R.fe,EXT_PICK,e)))setPhase('grab')}
+ else if(R.phase=='grab'){if(tw(.35,e=>R.open=lerp(1,0,e))){it.state='held';say('Objeto '+it.id+' sujetado → contenedor '+NAME[it.type].toLowerCase());setPhase('up1')}}
+ else if(R.phase=='up1'){if(tw(.8,e=>R.ext=lerp(R.fe,EXT_UP,e)))setPhase('move')}
+ else if(R.phase=='move'){if(tw(1.2,e=>R.x=lerp(R.fx,BINX[it.type],e)))setPhase('down2')}
+ else if(R.phase=='down2'){if(tw(.7,e=>R.ext=lerp(R.fe,EXT_BIN,e))){it.state='falling';it.vy=0;const q=counts[it.type],c=q%4,r=Math.floor(q/4);it.tx=BINX[it.type]+(c-1.5)*34;it.land=BIN_BOT-S/2-r*(S+2);setPhase('release')}}
+ else if(R.phase=='release'){if(tw(.35,e=>R.open=lerp(0,1,e)))setPhase('up2')}
+ else if(R.phase=='up2'){if(tw(.6,e=>R.ext=lerp(R.fe,EXT_UP,e)))setPhase('back')}
+ else if(R.phase=='back'){if(tw(1,e=>R.x=lerp(R.fx,PICK_X,e))){R.item=null;setPhase('wait')}}
+ // posición de objetos
+ for(const i of items){
+  if(i.state=='held'){i.x=R.x;i.cy=RAIL+R.ext-S/2}
+  if(i.state=='falling'){i.vy+=1400*dt;i.cy+=i.vy*dt;i.x+=((i.tx!=null?i.tx:BINX[i.type])-i.x)*Math.min(1,dt*14);
+   if(i.cy>=i.land){i.cy=i.land;i.state='done';counts[i.type]++;say('Objeto '+i.id+' depositado en contenedor '+NAME[i.type].toLowerCase()+'.');check()}}
+ }
+}
+const fill_t=k=>counts[k]/TOTAL[k]*INNER;
+let DET=null,PEND=null;
+function lineaObj(i){
+ const d=DET&&DET.find(o=>o.n==i.id);
+ const pred=i.type=='O'?'ORGANICO':'INORGANICO';
+ let s='Objeto '+String(i.id).padStart(2)+': ';
+ if(d&&d.inicio_s!=null)s+='seg '+d.inicio_s.toFixed(1).padStart(5)+' a '+d.fin_s.toFixed(1).padStart(5)+' | ';
+ if(d&&d.pct_org!=null)s+=String(Math.round(d.pct_org)).padStart(3)+'% org / '+String(Math.round(100-d.pct_org)).padStart(3)+'% inorg -> ';
+ s+=pred;
+ if(d&&d.mezclado)s+='  <-- MEZCLADO, REVISAR';
+ return s;
+}
+function check(){
+ const n=counts.O+counts.I;
+ const hechos=items.filter(i=>i.state=='done').sort((a,b)=>a.id-b.id);
+ const sep='-'.repeat(70);
+ let t='Detalle por objeto:\n'+sep+'\n'+hechos.map(lineaObj).join('\n');
+ if(n==ORDER.length&&!done){done=true;say('Clasificación completa.');
+  const mez=DET?DET.filter(o=>o.mezclado).length:null;
+  t='='.repeat(45)+'\nObjetos únicos detectados: '+n+'\n  Orgánicos (verde):       '+counts.O+'\n  Inorgánicos (rojo):      '+counts.I+'\n'+'='.repeat(45)+'\n\n'+t+'\n'+sep+(mez!=null?'\nObjetos con votos mezclados: '+mez:'');}
+ document.getElementById('res').textContent=t;
+}
+function css(v){return getComputedStyle(document.documentElement).getPropertyValue(v).trim()}
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r)}
+
+function drawBin(k,label,col,C){
+ const x=BINX[k]-BINW/2;
+ ctx.save();
+ ctx.beginPath();ctx.moveTo(x,BIN_TOP);ctx.lineTo(x+BINW,BIN_TOP);ctx.lineTo(x+BINW-12,BIN_BOT+2);ctx.lineTo(x+12,BIN_BOT+2);ctx.closePath();
+ ctx.fillStyle=C.floor;ctx.fill();
+ ctx.restore();
+ ctx.beginPath();ctx.moveTo(x,BIN_TOP);ctx.lineTo(x+BINW,BIN_TOP);ctx.lineTo(x+BINW-12,BIN_BOT+2);ctx.lineTo(x+12,BIN_BOT+2);ctx.closePath();
+ ctx.strokeStyle=col;ctx.lineWidth=4;ctx.stroke();
+ ctx.fillStyle=col;ctx.font='bold 16px system-ui';ctx.textAlign='center';
+ ctx.fillText(label,BINX[k],BIN_TOP-12);
+ ctx.font='bold 28px system-ui';ctx.fillText(counts[k],BINX[k],BIN_BOT+42);
+}
+function draw(){
+ const C={fg:css('--fg'),muted:css('--muted'),belt:css('--belt'),belt2:css('--belt2'),green:css('--green'),red:css('--red'),steel:css('--steel'),floor:css('--floor')};
+ ctx.clearRect(0,0,900,540);
+ // suelo
+ ctx.fillStyle=C.floor;ctx.fillRect(0,BIN_BOT+4,900,102);
+ // banda
+ ctx.fillStyle=C.belt;rr(215,BELT_TOP,470,30,15);ctx.fill();
+ ctx.strokeStyle=C.belt2;ctx.lineWidth=3;
+ for(let x=215+offset;x<685;x+=24){ctx.beginPath();ctx.moveTo(x,BELT_TOP+4);ctx.lineTo(x,BELT_TOP+26);ctx.stroke()}
+ ctx.fillStyle=C.steel;ctx.fillRect(250,BELT_TOP+30,10,38);ctx.fillRect(640,BELT_TOP+30,10,38);
+ ctx.fillStyle=C.muted;ctx.font='12px system-ui';ctx.textAlign='center';ctx.fillText('BANDA TRANSPORTADORA',450,BELT_TOP+52);
+ // zona de captura
+ ctx.setLineDash([5,5]);ctx.strokeStyle=C.muted;ctx.strokeRect(PICK_X-26,BELT_TOP-44,52,44);ctx.setLineDash([]);
+ // contenedores
+ drawBin('O','ORGÁNICOS',C.green,C);drawBin('I','INORGÁNICOS',C.red,C);
+ // riel y robot
+ ctx.fillStyle=C.steel;rr(30,RAIL-5,840,10,5);ctx.fill();
+ const tipY=RAIL+R.ext;
+ ctx.fillStyle=C.fg;rr(R.x-26,RAIL-16,52,32,6);ctx.fill();
+ ctx.fillStyle=C.steel;ctx.fillRect(R.x-5,RAIL+14,10,Math.max(0,R.ext-48));
+ const sp=21+R.open*14;
+ ctx.fillStyle=C.fg;rr(R.x-sp-5,tipY-36,sp*2+10,8,3);ctx.fill();
+ ctx.fillRect(R.x-sp-5,tipY-32,6,32);ctx.fillRect(R.x+sp-1,tipY-32,6,32);
+ // objetos
+ for(const i of items){
+   ctx.fillStyle=i.type=='O'?C.green:C.red;rr(i.x-S/2,i.cy-S/2,S,S,5);ctx.fill();
+  ctx.fillStyle='#fff';ctx.font='bold 14px system-ui';ctx.textAlign='center';ctx.fillText(i.id,i.x,i.cy+5);
+ }
+ if(done){ctx.fillStyle=C.fg;ctx.font='bold 22px system-ui';ctx.textAlign='center';
+  ctx.fillText('Clasificación completa',450,200);ctx.font='16px system-ui';
+  ctx.fillText(counts.O+' orgánicos · '+counts.I+' inorgánicos',450,228)}
+ document.getElementById('sT').textContent=(counts.O+counts.I);
+ document.getElementById('sO').textContent=counts.O;
+ document.getElementById('sI').textContent=counts.I;
+}
+let last=performance.now();
+function loop(n){const dt=Math.min(.05,(n-last)/1000);last=n;if(running)update(dt);draw();requestAnimationFrame(loop)}
+document.getElementById('bP').onclick=e=>{running=!running;e.target.textContent=running?'Pausar':'Continuar'};
+document.getElementById('bR').onclick=()=>{reset();running=true;document.getElementById('bP').textContent='Pausar'};
+document.getElementById('vel').oninput=e=>speed=+e.target.value;
+document.getElementById('bL').onclick=()=>{const s=document.getElementById('seq').value.toUpperCase().replace(/[^IO]/g,'');if(!s)return;DET=PEND;PEND=null;ORDER=s;calcTotal();reset();running=true;document.getElementById('bP').textContent='Pausar'};
+document.getElementById('bJ').onclick=()=>document.getElementById('jsonFile').click();
+function aplicarDatos(d){
+  const lista=Array.isArray(d.objetos)?d.objetos.filter(o=>o&&(o.pred=='O'||o.pred=='I')):[];
+  const s=lista.length?lista.map(o=>o.pred).join(''):String(d.secuencia||'').toUpperCase().replace(/[^IO]/g,'');
+  if(!s)throw 0;
+  document.getElementById('seq').value=s;
+  PEND=lista.length?lista:null;
+  document.getElementById('bL').click();   // reutiliza tu lógica de "Cargar"
+}
+document.getElementById('jsonFile').onchange=async e=>{
+ const f=e.target.files[0]; if(!f)return;
+ try{aplicarDatos(JSON.parse(await f.text()))}catch(_){say('JSON inválido: falta el campo "secuencia".')}
+ e.target.value='';
+};
+// ---- Lectura automática desde Google Drive (archivo compartido "cualquiera con el enlace") ----
+const LS={get:k=>{try{return localStorage.getItem(k)||''}catch(_){return ''}},set:(k,v)=>{try{localStorage.setItem(k,v)}catch(_){}}};
+document.getElementById('driveId').value=LS.get('driveId');
+document.getElementById('driveKey').value=LS.get('driveKey');
+document.getElementById('bD').onclick=async()=>{
+ let id=document.getElementById('driveId').value.trim();
+ const key=document.getElementById('driveKey').value.trim();
+ const m=id.match(/[-\w]{25,}/);if(m)id=m[0];   // acepta también el enlace completo de Drive
+ if(!id||!key){say('Falta el ID del archivo o la API key.');return}
+ LS.set('driveId',id);LS.set('driveKey',key);
+ say('Leyendo resultado.json de Drive…');
+ try{
+  const r=await fetch('https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(id)+'?alt=media&key='+encodeURIComponent(key)+'&_='+Date.now(),{cache:'no-store'});
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  aplicarDatos(await r.json());
+ }catch(err){say('No se pudo leer de Drive ('+((err&&err.message)||'el JSON no tiene "secuencia"')+'). Revisa que el archivo esté compartido como "Cualquiera con el enlace", el ID y la API key.')}
+};
+reset();requestAnimationFrame(loop);
+</script>
+</body>
+</html>
